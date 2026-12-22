@@ -1,0 +1,20 @@
+[package]
+name = "pulsegrid"
+version = "0.1.0"
+description = "PulseGrid — Real-Time Tap-to-Strike Micro-Options Arena on Solana + MagicBlock Ephemeral Rollups"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "pulsegrid"
+
+[features]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+cpi = ["no-entrypoint"]
+default = []
+
+[dependencies]
+anchor-lang = "0.31.1"
+ephemeral-rollups-sdk = { version = "0.2.9", features = ["anchor"] }
