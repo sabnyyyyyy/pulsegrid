@@ -639,23 +639,60 @@ export default function ArenaPage() {
     }
     setWithdrawing(true);
     try {
+      let totalWithdrawn = 0;
+
+      // 1. If user has positive Devnet profit & House Vault is configured on server, pay real Devnet SOL profit!
+      if (cluster === "devnet" && stats.netPnl > 0.001 && sessionAccountAddr) {
+        try {
+          const payoutRes = await fetch("/api/payout", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              recipient: publicKey.toBase58(),
+              sessionAccount: sessionAccountAddr,
+              profitSol: stats.netPnl,
+              cluster: "devnet",
+            }),
+          });
+          if (payoutRes.ok) {
+            const payoutData = (await payoutRes.json()) as {
+              signature: string;
+              paidSol: number;
+            };
+            totalWithdrawn += payoutData.paidSol;
+            pushTxHistory({
+              id: `payout-${Date.now()}`,
+              kind: "WITHDRAW_SOL",
+              cluster: "devnet",
+              asset,
+              summary: `House Vault Profit Payout (+${payoutData.paidSol.toFixed(4)} Devnet SOL)`,
+              signature: payoutData.signature,
+              ts: Date.now(),
+            });
+          }
+        } catch {
+          // Proceed with reclaiming Session Key SOL even if House Vault is not configured
+        }
+      }
+
+      // 2. Sweep remaining SOL from Ephemeral Session Key back to Phantom
       const { signature, withdrawnSol } = await sendWithdrawSessionSol({
         sessionAuthority: sessionKeyRef.current,
         recipientWallet: publicKey,
         cluster,
       });
+      totalWithdrawn += withdrawnSol;
 
       pushTxHistory({
         id: `wd-${Date.now()}`,
         kind: "WITHDRAW_SOL",
         cluster,
         asset,
-        summary: `Withdrew ${withdrawnSol.toFixed(5)} SOL back to Phantom`,
+        summary: `Reclaimed ${withdrawnSol.toFixed(5)} SOL from Session Key to Phantom`,
         signature,
         ts: Date.now(),
       });
 
-      // Clear ended session state
       sessionKeyRef.current = null;
       sessionAccountRef.current = null;
       setSessionAuthorityAddr(null);
@@ -665,14 +702,14 @@ export default function ArenaPage() {
       setActiveTab("history");
       setToast({
         kind: "hit",
-        text: `Withdrew ${withdrawnSol.toFixed(5)} SOL back to your Phantom wallet! Check Tx tab.`,
+        text: `Withdrew ${totalWithdrawn.toFixed(4)} SOL total to your Phantom wallet! Check Tx tab.`,
       });
     } catch (err) {
       setTxError(classifyWalletError(err, cluster));
     } finally {
       setWithdrawing(false);
     }
-  }, [asset, cluster, publicKey, pushTxHistory]);
+  }, [asset, cluster, publicKey, pushTxHistory, sessionAccountAddr, stats.netPnl]);
 
   const handleExportReceipt = useCallback(() => {
     const receipt = {
