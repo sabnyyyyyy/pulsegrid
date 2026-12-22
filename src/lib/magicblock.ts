@@ -70,7 +70,7 @@ export const PULSEGRID_DEVNET_PROGRAM_ID =
 export const PULSEGRID_MAINNET_PROGRAM_ID =
   process.env.NEXT_PUBLIC_PULSEGRID_MAINNET_PROGRAM_ID || "";
 
-/** Public Treasury Wallet receiving the 2.5% protocol fee onchain */
+/** Public Treasury Wallet receiving the 3% protocol fee onchain */
 export const PULSEGRID_TREASURY_WALLET =
   process.env.NEXT_PUBLIC_TREASURY_WALLET ||
   "ExDgxvaAMG4rtt86pjRcufiTW31SVpwSyaQ2QGcui83T";
@@ -200,6 +200,19 @@ export function decodePulseSessionAccount(data: Uint8Array): {
   };
 }
 
+async function getFastBlockhash(
+  cluster: SolanaCluster
+): Promise<{ blockhash: string; lastValidBlockHeight: number }> {
+  // Always fetch blockhash from the matching Solana L1 cluster RPC (never mix ER blockhash into an L1 tx)
+  const conn = createSolanaConnection(cluster);
+  return Promise.race([
+    conn.getLatestBlockhash("confirmed"),
+    new Promise<never>((_, rej) =>
+      setTimeout(() => rej(new Error("Solana RPC blockhash timeout — please retry")), 6000)
+    ),
+  ]);
+}
+
 export async function buildInitOnchainSessionTx(params: {
   payer: PublicKey;
   sessionAuthority: Keypair;
@@ -220,16 +233,13 @@ export async function buildInitOnchainSessionTx(params: {
   const programIdStr = getProgramIdForCluster(cluster);
   if (!programIdStr) {
     throw new Error(
-      "Mainnet Program ID not configured yet. Deploy programs/pulsegrid-native/dist/pulsegrid_mainnet_sbpfv3.so to Mainnet and set NEXT_PUBLIC_PULSEGRID_MAINNET_PROGRAM_ID."
+      "Mainnet Program ID not configured yet. Switch to Devnet for live onchain sessions, or deploy pulsegrid_mainnet_sbpfv3.so to Mainnet."
     );
   }
   const programPubkey = new PublicKey(programIdStr);
-  const connection = createSolanaConnection(cluster);
-  const rentLamports = await connection.getMinimumBalanceForRentExemption(
-    PULSE_SESSION_SPACE
-  );
-  const { blockhash, lastValidBlockHeight } =
-    await connection.getLatestBlockhash("confirmed");
+  // Fixed rent-exempt amount for 56-byte account (~0.00128 SOL, safe buffer 0.0015 SOL) avoids slow extra RPC roundtrip
+  const rentLamports = 1_500_000;
+  const { blockhash, lastValidBlockHeight } = await getFastBlockhash(cluster);
 
   const initialCreditsLamports = BigInt(
     Math.round(initialSessionSol * LAMPORTS_PER_SOL)
@@ -265,11 +275,11 @@ export async function buildInitOnchainSessionTx(params: {
     lastValidBlockHeight,
   }).add(createAccountIx, fundGasIx, initSessionIx);
 
-  // Optional 2.5% protocol fee routed directly to configured Treasury Wallet
+  // Optional 3% protocol fee routed directly to configured Treasury Wallet
   if (PULSEGRID_TREASURY_WALLET.trim()) {
     try {
       const treasuryPubkey = new PublicKey(PULSEGRID_TREASURY_WALLET.trim());
-      const feeLamports = Math.max(1000, Math.round(gasLamports * 0.025));
+      const feeLamports = Math.max(1000, Math.round(gasLamports * 0.03));
       tx.add(
         SystemProgram.transfer({
           fromPubkey: payer,
@@ -337,11 +347,11 @@ export async function sendOnchainPlaceStrike(params: {
     lastValidBlockHeight,
   }).add(ix);
 
-  // Route 2.5% protocol fee onchain directly to configured Treasury Wallet on every tap
+  // Route 3% protocol fee onchain directly to configured Treasury Wallet on every tap
   if (PULSEGRID_TREASURY_WALLET.trim()) {
     try {
       const treasuryPubkey = new PublicKey(PULSEGRID_TREASURY_WALLET.trim());
-      const feeLamports = Math.max(1000, Math.round(Number(stakeLamports) * 0.025));
+      const feeLamports = Math.max(1000, Math.round(Number(stakeLamports) * 0.03));
       tx.add(
         SystemProgram.transfer({
           fromPubkey: sessionAuthority.publicKey,
@@ -385,8 +395,7 @@ export async function sendOnchainResolveStrike(params: {
   }
   const programPubkey = new PublicKey(programIdStr);
   const conn = createSolanaConnection(cluster);
-  const { blockhash, lastValidBlockHeight } =
-    await conn.getLatestBlockhash("confirmed");
+  const { blockhash, lastValidBlockHeight } = await getFastBlockhash(cluster);
 
   const stakeLamports = BigInt(Math.max(1, Math.round(stakeSol * LAMPORTS_PER_SOL)));
   const multiplierBps = Math.min(250_000, Math.max(10_500, Math.round(multiplier * 10_000)));
@@ -413,6 +422,50 @@ export async function sendOnchainResolveStrike(params: {
   return { signature };
 }
 
+/**
+ * Sweeps all remaining real SOL from the Ephemeral Session Key back to the user's
+ * connected Phantom wallet onchain (zero popup — signed by the Session Key itself).
+ */
+export async function sendWithdrawSessionSol(params: {
+  sessionAuthority: Keypair;
+  recipientWallet: PublicKey;
+  cluster?: SolanaCluster;
+}): Promise<{ signature: string; withdrawnSol: number }> {
+  const { sessionAuthority, recipientWallet, cluster = "devnet" } = params;
+  const conn = createSolanaConnection(cluster);
+  const lamports = await conn.getBalance(sessionAuthority.publicKey, "confirmed");
+  // Exact 1-signature Solana base fee (5,000 lamports) so balance hits exactly 0 (avoids InsufficientFundsForRent)
+  const feeReserve = 5_000;
+  const transferLamports = lamports - feeReserve;
+
+  if (transferLamports <= 0) {
+    throw new Error("No remaining SOL left in Ephemeral Session Key to withdraw.");
+  }
+
+  const { blockhash, lastValidBlockHeight } = await getFastBlockhash(cluster);
+  const tx = new Transaction({
+    feePayer: sessionAuthority.publicKey,
+    blockhash,
+    lastValidBlockHeight,
+  }).add(
+    SystemProgram.transfer({
+      fromPubkey: sessionAuthority.publicKey,
+      toPubkey: recipientWallet,
+      lamports: transferLamports,
+    })
+  );
+  tx.sign(sessionAuthority);
+
+  const signature = await conn.sendRawTransaction(tx.serialize(), {
+    skipPreflight: false,
+  });
+
+  return {
+    signature,
+    withdrawnSol: Number((transferLamports / LAMPORTS_PER_SOL).toFixed(5)),
+  };
+}
+
 export const MAX_MEMO_BYTES = 512;
 
 export function serializeSessionMemo(summary: SessionSummaryPayload): Buffer {
@@ -429,9 +482,7 @@ export async function buildSettlementTransaction(
   summary: SessionSummaryPayload,
   cluster: SolanaCluster = "devnet"
 ): Promise<Transaction> {
-  const connection = createSolanaConnection(cluster);
-  const { blockhash, lastValidBlockHeight } =
-    await connection.getLatestBlockhash("confirmed");
+  const { blockhash, lastValidBlockHeight } = await getFastBlockhash(cluster);
 
   const memoData = serializeSessionMemo({ ...summary, cluster });
   const memoIx = new TransactionInstruction({

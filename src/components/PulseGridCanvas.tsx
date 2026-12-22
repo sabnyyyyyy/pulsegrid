@@ -67,9 +67,17 @@ export function PulseGridCanvas({
       const sample = cells.find((c) => c.colIndex === col);
       if (sample) {
         const secsAhead = Math.max(1, Math.round((sample.windowEndMs - nowMs) / 1000));
+        const mins = Math.floor(secsAhead / 60);
+        const remSecs = secsAhead % 60;
+        const label =
+          mins >= 1
+            ? remSecs > 0
+              ? `+${mins}m ${String(remSecs).padStart(2, "0")}s`
+              : `+${mins}m`
+            : `+${secsAhead}s`;
         headers.push({
           colIndex: col,
-          label: `+${secsAhead}s`,
+          label,
           windowStartMs: sample.windowStartMs,
         });
       }
@@ -146,7 +154,10 @@ export function PulseGridCanvas({
 
   const bucketMs = BUCKET_SECONDS * 1000;
   const bucketProgressPct = ((nowMs % bucketMs) / bucketMs) * 100;
-  const secsLeftInBucket = Math.max(0.1, (bucketMs - (nowMs % bucketMs)) / 1000).toFixed(1);
+  const totalSecsLeft = Math.max(1, Math.ceil((bucketMs - (nowMs % bucketMs)) / 1000));
+  const minsLeft = Math.floor(totalSecsLeft / 60);
+  const secsRem = totalSecsLeft % 60;
+  const countdownLabel = `${minsLeft}m ${String(secsRem).padStart(2, "0")}s`;
 
   const handleCellClick = (cell: GridCellSpec) => {
     setPoppedCellId(cell.id);
@@ -179,8 +190,8 @@ export function PulseGridCanvas({
             {ASSETS[asset].pair}
           </span>
           <span className="text-[#b9b1d4]">
-            Next wave in{" "}
-            <strong className="font-mono-num text-[#ff9f1c]">{secsLeftInBucket}s</strong>
+            Next 3m wave in{" "}
+            <strong className="font-mono-num text-[#ff9f1c]">{countdownLabel}</strong>
           </span>
         </div>
 

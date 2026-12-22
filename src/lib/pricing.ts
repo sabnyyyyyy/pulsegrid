@@ -19,7 +19,7 @@ export const ASSETS: Record<AssetSymbol, AssetConfig> = {
     pair: "SOL/USD",
     name: "Solana",
     pythFeedId: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
-    baseStepPct: 0.00028,
+    baseStepPct: 0.0012,
     fallbackPrice: 57.91,
     decimals: 3,
   },
@@ -28,7 +28,7 @@ export const ASSETS: Record<AssetSymbol, AssetConfig> = {
     pair: "BTC/USD",
     name: "Bitcoin",
     pythFeedId: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
-    baseStepPct: 0.00018,
+    baseStepPct: 0.0008,
     fallbackPrice: 45609.0,
     decimals: 1,
   },
@@ -37,7 +37,7 @@ export const ASSETS: Record<AssetSymbol, AssetConfig> = {
     pair: "ETH/USD",
     name: "Ethereum",
     pythFeedId: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
-    baseStepPct: 0.00022,
+    baseStepPct: 0.001,
     fallbackPrice: 1492.88,
     decimals: 2,
   },
@@ -47,8 +47,8 @@ export const ASSET_LIST: AssetConfig[] = [ASSETS.SOL, ASSETS.BTC, ASSETS.ETH];
 
 export const GRID_ROWS = 7; // 3 above spot, 1 at spot, 3 below spot
 export const GRID_COLS = 5; // 5 future time buckets
-export const BUCKET_SECONDS = 5; // 5 seconds per column
-export const HOUSE_EDGE = 0.025; // 2.5% transparent protocol spread
+export const BUCKET_SECONDS = 180; // 3 minutes minimum per column (+3m .. +15m)
+export const HOUSE_EDGE = 0.03; // 3.0% transparent protocol spread
 export const MIN_MULTIPLIER = 1.15;
 export const MAX_MULTIPLIER = 18.0;
 

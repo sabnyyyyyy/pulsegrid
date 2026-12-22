@@ -8,6 +8,7 @@ import { Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
 import {
   Activity,
   AlertTriangle,
+  ArrowDownToLine,
   ArrowLeft,
   CheckCircle2,
   Download,
@@ -56,6 +57,7 @@ import {
   getSolanaExplorerTxUrl,
   sendOnchainPlaceStrike,
   sendOnchainResolveStrike,
+  sendWithdrawSessionSol,
   type SolanaCluster,
   type TelemetrySnapshot,
 } from "@/lib/magicblock";
@@ -67,14 +69,19 @@ const WalletMultiButton = dynamic(
   { ssr: false }
 );
 
-const STAKE_PRESETS = [0.05, 0.1, 0.25, 0.5];
-const INITIAL_SESSION_SOL = 1.0;
+const STAKE_PRESETS = [0.01, 0.02, 0.05, 0.1];
+const INITIAL_SESSION_SOL = 0.1;
 
 type RightTab = "strikes" | "history" | "telemetry" | "inspector";
 
 interface TxHistoryItem {
   id: string;
-  kind: "INIT_SESSION" | "PLACE_STRIKE" | "RESOLVE_STRIKE" | "COMMIT_SETTLEMENT";
+  kind:
+    | "INIT_SESSION"
+    | "PLACE_STRIKE"
+    | "RESOLVE_STRIKE"
+    | "COMMIT_SETTLEMENT"
+    | "WITHDRAW_SOL";
   cluster: SolanaCluster;
   asset: AssetSymbol;
   summary: string;
@@ -114,7 +121,7 @@ export default function ArenaPage() {
   const [sessionAuthorityAddr, setSessionAuthorityAddr] = useState<string | null>(null);
   const [initializingSession, setInitializingSession] = useState<boolean>(false);
   const [balance, setBalance] = useState<number>(0);
-  const [stake, setStake] = useState<number>(0.1);
+  const [stake, setStake] = useState<number>(0.01);
   const [orders, setOrders] = useState<StrikeOrder[]>([]);
   const [streak, setStreak] = useState<number>(0);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
@@ -127,6 +134,7 @@ export default function ArenaPage() {
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
   const [telemetryLoading, setTelemetryLoading] = useState<boolean>(false);
   const [settling, setSettling] = useState<boolean>(false);
+  const [withdrawing, setWithdrawing] = useState<boolean>(false);
   const [lastSettlementSig, setLastSettlementSig] = useState<string | null>(null);
   const [txError, setTxError] = useState<string | null>(null);
   const [txHistory, setTxHistory] = useState<TxHistoryItem[]>([]);
@@ -206,13 +214,17 @@ export default function ArenaPage() {
         sessionAuthority,
         sessionAccount,
         initialSessionSol: INITIAL_SESSION_SOL,
-        gasFundSol: 0.05,
+        gasFundSol: INITIAL_SESSION_SOL,
         cluster,
       });
 
       const connection = createSolanaConnection(cluster);
-      const signature = await sendTransaction(tx, connection);
-      await connection.confirmTransaction(signature, "confirmed");
+      const signature = await sendTransaction(tx, connection, { skipPreflight: false });
+      // Confirm with bounded 8s timeout so UI never hangs if public RPC WS stalls
+      await Promise.race([
+        connection.confirmTransaction(signature, "confirmed"),
+        new Promise((r) => setTimeout(r, 8000)),
+      ]);
 
       sessionKeyRef.current = sessionAuthority;
       sessionAccountRef.current = sessionAccount.publicKey;
@@ -228,7 +240,7 @@ export default function ArenaPage() {
         kind: "INIT_SESSION",
         cluster,
         asset,
-        summary: `InitSession (${INITIAL_SESSION_SOL.toFixed(2)} SOL) + 0.05 SOL Gas`,
+        summary: `InitSession (${INITIAL_SESSION_SOL.toFixed(2)} SOL deposited 1:1)`,
         signature,
         ts: Date.now(),
       });
@@ -589,8 +601,12 @@ export default function ArenaPage() {
       );
 
       const connection = createSolanaConnection(cluster);
-      const signature = await sendTransaction(tx, connection);
-      await connection.confirmTransaction(signature, "confirmed");
+      const signature = await sendTransaction(tx, connection, { skipPreflight: false });
+      // Confirm with bounded 8s timeout so UI never hangs if public RPC WS stalls
+      await Promise.race([
+        connection.confirmTransaction(signature, "confirmed"),
+        new Promise((r) => setTimeout(r, 8000)),
+      ]);
 
       setLastSettlementSig(signature);
       pushTxHistory({
@@ -614,6 +630,49 @@ export default function ArenaPage() {
       setSettling(false);
     }
   }, [asset, cluster, connected, orders.length, publicKey, pushTxHistory, sendTransaction, stats]);
+
+  const handleWithdrawSession = useCallback(async () => {
+    setTxError(null);
+    if (!sessionKeyRef.current || !publicKey) {
+      setTxError("No active onchain session or connected Phantom wallet to withdraw to.");
+      return;
+    }
+    setWithdrawing(true);
+    try {
+      const { signature, withdrawnSol } = await sendWithdrawSessionSol({
+        sessionAuthority: sessionKeyRef.current,
+        recipientWallet: publicKey,
+        cluster,
+      });
+
+      pushTxHistory({
+        id: `wd-${Date.now()}`,
+        kind: "WITHDRAW_SOL",
+        cluster,
+        asset,
+        summary: `Withdrew ${withdrawnSol.toFixed(5)} SOL back to Phantom`,
+        signature,
+        ts: Date.now(),
+      });
+
+      // Clear ended session state
+      sessionKeyRef.current = null;
+      sessionAccountRef.current = null;
+      setSessionAuthorityAddr(null);
+      setSessionAccountAddr(null);
+      balanceRef.current = 0;
+      setBalance(0);
+      setActiveTab("history");
+      setToast({
+        kind: "hit",
+        text: `Withdrew ${withdrawnSol.toFixed(5)} SOL back to your Phantom wallet! Check Tx tab.`,
+      });
+    } catch (err) {
+      setTxError(classifyWalletError(err, cluster));
+    } finally {
+      setWithdrawing(false);
+    }
+  }, [asset, cluster, publicKey, pushTxHistory]);
 
   const handleExportReceipt = useCallback(() => {
     const receipt = {
@@ -809,6 +868,18 @@ export default function ArenaPage() {
               )}
             </div>
 
+            {sessionReady && (
+              <button
+                type="button"
+                onClick={handleWithdrawSession}
+                disabled={withdrawing}
+                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#ff9f1c]/55 bg-[#ff9f1c]/15 px-3.5 text-xs font-extrabold text-[#ffd280] transition-all hover:bg-[#ff9f1c]/28 disabled:opacity-60"
+              >
+                <ArrowDownToLine className="h-3.5 w-3.5" />
+                {withdrawing ? "Withdrawing…" : "Withdraw SOL"}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleCommitToSolana}
@@ -845,9 +916,10 @@ export default function ArenaPage() {
                 </span>
               </p>
               <p className="mt-1 text-xs text-[#cfc8e6]">
-                Sign once with Phantom (Devnet) to create your onchain{" "}
-                <code className="font-mono-num text-[#c8ff2e]">PulseSessionAccount</code> + fund
-                0.05 Devnet SOL gas to your Ephemeral Session Key. After that,{" "}
+                Sign once with Phantom ({CLUSTER_CONFIG[cluster].shortLabel}) to deposit{" "}
+                <strong>0.10 SOL (1:1)</strong> into your onchain{" "}
+                <code className="font-mono-num text-[#c8ff2e]">PulseSessionAccount</code> +
+                Ephemeral Session Key (3% protocol fee routed to Treasury). After that,{" "}
                 <strong>every tap &amp; win executes onchain with zero Phantom popups!</strong>
               </p>
             </div>
@@ -860,7 +932,7 @@ export default function ArenaPage() {
               <Rocket className="h-4 w-4" />
               {initializingSession
                 ? "Confirm in Phantom…"
-                : "Start Onchain Session (0.05 Devnet SOL)"}
+                : `Start Onchain Session (${INITIAL_SESSION_SOL.toFixed(2)} ${CLUSTER_CONFIG[cluster].shortLabel} SOL)`}
             </button>
           </div>
         )}
@@ -1356,7 +1428,7 @@ export default function ArenaPage() {
                     )}
                     {PULSEGRID_TREASURY_WALLET && (
                       <p className="mt-2 border-t border-white/10 pt-2 font-mono-num text-[10px] text-[#c8ff2e]">
-                        2.5% Fee Treasury: {PULSEGRID_TREASURY_WALLET.slice(0, 6)}…
+                        3% Fee Treasury: {PULSEGRID_TREASURY_WALLET.slice(0, 6)}…
                         {PULSEGRID_TREASURY_WALLET.slice(-6)}
                       </p>
                     )}
