@@ -190,7 +190,7 @@ export function PulseGridCanvas({
             {ASSETS[asset].pair}
           </span>
           <span className="text-[#b9b1d4]">
-            Next 3m wave in{" "}
+            Next 6m wave in{" "}
             <strong className="font-mono-num text-[#ff9f1c]">{countdownLabel}</strong>
           </span>
         </div>

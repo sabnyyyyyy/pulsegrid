@@ -19,7 +19,7 @@ export const ASSETS: Record<AssetSymbol, AssetConfig> = {
     pair: "SOL/USD",
     name: "Solana",
     pythFeedId: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
-    baseStepPct: 0.0012,
+    baseStepPct: 0.0035,
     fallbackPrice: 57.91,
     decimals: 3,
   },
@@ -28,7 +28,7 @@ export const ASSETS: Record<AssetSymbol, AssetConfig> = {
     pair: "BTC/USD",
     name: "Bitcoin",
     pythFeedId: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
-    baseStepPct: 0.0008,
+    baseStepPct: 0.0022,
     fallbackPrice: 45609.0,
     decimals: 1,
   },
@@ -37,7 +37,7 @@ export const ASSETS: Record<AssetSymbol, AssetConfig> = {
     pair: "ETH/USD",
     name: "Ethereum",
     pythFeedId: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
-    baseStepPct: 0.001,
+    baseStepPct: 0.0028,
     fallbackPrice: 1492.88,
     decimals: 2,
   },
@@ -47,10 +47,10 @@ export const ASSET_LIST: AssetConfig[] = [ASSETS.SOL, ASSETS.BTC, ASSETS.ETH];
 
 export const GRID_ROWS = 7; // 3 above spot, 1 at spot, 3 below spot
 export const GRID_COLS = 5; // 5 future time buckets
-export const BUCKET_SECONDS = 180; // 3 minutes minimum per column (+3m .. +15m)
+export const BUCKET_SECONDS = 360; // 6 minutes minimum per column (+6m .. +30m)
 export const HOUSE_EDGE = 0.03; // 3.0% transparent protocol spread
 export const MIN_MULTIPLIER = 1.15;
-export const MAX_MULTIPLIER = 18.0;
+export const MAX_MULTIPLIER = 8.5; // Capped to protect pool solvency against tail-risk spikes
 
 export interface PriceTick {
   ts: number; // ms epoch
@@ -144,8 +144,10 @@ export function estimatePerSecondVol(ticks: PriceTick[], baseStepPct: number): n
 }
 
 /**
- * Computes transparent Black-Scholes-inspired range hit probability and payout multiplier
- * for a price band [bandLow, bandHigh] at time horizon `timeToExpirySec`.
+ * Computes realistic barrier-touch probability using the Brownian Motion Reflection Principle:
+ * P(touch barrier at distance d within T) = 2 * (1 - Phi(|d| / sigma_T)),
+ * adjusted for the band width and 3% protocol edge + OTM tail-risk skew so ATM cells
+ * can NEVER be exploited with inflated multipliers.
  */
 export function computeCellMultiplier(params: {
   spotPrice: number;
@@ -157,20 +159,30 @@ export function computeCellMultiplier(params: {
   const { spotPrice, bandLow, bandHigh, timeToExpirySec, perSecVol } = params;
   const safeSpot = Math.max(spotPrice, 0.0001);
   const safeTime = Math.max(timeToExpirySec, 1);
-  const sigmaWindowUsd = Math.max(safeSpot * perSecVol * Math.sqrt(safeTime), safeSpot * 0.00015);
 
-  const zLow = (bandLow - safeSpot) / sigmaWindowUsd;
-  const zHigh = (bandHigh - safeSpot) / sigmaWindowUsd;
-  const rawProb = Math.max(normalCdf(zHigh) - normalCdf(zLow), 0.01);
+  // Calibrated volatility over the target window
+  const sigmaWindowUsd = Math.max(safeSpot * perSecVol * Math.sqrt(safeTime), safeSpot * 0.0005);
+  const bandMid = (bandLow + bandHigh) / 2;
 
-  // Barrier-touch adjustment: touching anywhere during the 5s window is slightly more likely than endpoint-only
-  const touchProb = Math.min(Math.max(rawProb * 1.32, 0.04), 0.85);
-  const fairMult = (1 - HOUSE_EDGE) / touchProb;
+  // Distance to the nearest edge of the target band (0 if spot is already inside the band)
+  const edgeDistanceUsd =
+    safeSpot < bandLow ? bandLow - safeSpot : safeSpot > bandHigh ? safeSpot - bandHigh : 0;
+
+  const absZ = edgeDistanceUsd / sigmaWindowUsd;
+
+  // Reflection principle first-passage touch probability: 2 * (1 - Phi(|z|))
+  // Slightly discounted for time-window entry (entering during the 3m bucket, not before it)
+  const rawTouchProb = 2 * (1 - normalCdf(absZ)) * 0.84;
+  const touchProb = Math.min(Math.max(rawTouchProb, 0.08), 0.84);
+
+  // Add slight OTM tail-risk skew (0% ATM up to +4% far OTM) on top of 3% base protocol edge
+  const tailSkew = Math.min(0.04, absZ * 0.015);
+  const effectiveEdge = HOUSE_EDGE + tailSkew;
+  const fairMult = (1 - effectiveEdge) / touchProb;
   const clampedMult = Number(
     Math.min(Math.max(fairMult, MIN_MULTIPLIER), MAX_MULTIPLIER).toFixed(2)
   );
 
-  const bandMid = (bandLow + bandHigh) / 2;
   return {
     multiplier: clampedMult,
     impliedProbability: Number((touchProb * 100).toFixed(1)),
@@ -178,7 +190,7 @@ export function computeCellMultiplier(params: {
     sigmaWindowUsd: Number(sigmaWindowUsd.toFixed(4)),
     distanceUsd: Number((bandMid - safeSpot).toFixed(4)),
     timeToExpirySec: Number(safeTime.toFixed(1)),
-    houseEdgePct: Number((HOUSE_EDGE * 100).toFixed(1)),
+    houseEdgePct: Number((effectiveEdge * 100).toFixed(1)),
   };
 }
 
