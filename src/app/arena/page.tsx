@@ -91,6 +91,7 @@ interface TxHistoryItem {
 }
 
 const TX_HISTORY_KEY = "pulsegrid_onchain_tx_v2";
+const SESSION_ACCT_PREFIX = "pulsegrid_session_acct_v1_";
 
 interface PriceApiResponse {
   asset: AssetSymbol;
@@ -177,6 +178,35 @@ export default function ArenaPage() {
     });
   }, []);
 
+  // Restore the user's last public onchain PulseSessionAccount balance when Phantom reconnects
+  // (Stores ONLY the public account address — NEVER any private key)
+  useEffect(() => {
+    if (!connected || !publicKey) return;
+    const walletKey = `${SESSION_ACCT_PREFIX}${publicKey.toBase58()}`;
+    try {
+      const savedAcct = window.localStorage.getItem(walletKey);
+      if (!savedAcct) return;
+      const acctPubkey = new PublicKey(savedAcct);
+      const conn = createSolanaConnection(cluster);
+      void conn
+        .getAccountInfo(acctPubkey, "confirmed")
+        .then((info) => {
+          if (!info?.data) return;
+          const decoded = decodePulseSessionAccount(info.data);
+          const solBal = Number(decoded.balanceLamports) / LAMPORTS_PER_SOL;
+          sessionAccountRef.current = acctPubkey;
+          setSessionAccountAddr(savedAcct);
+          balanceRef.current = solBal;
+          setBalance(solBal);
+        })
+        .catch(() => {
+          // ignore transient RPC errors
+        });
+    } catch {
+      // ignore invalid stored pubkey
+    }
+  }, [connected, publicKey, cluster]);
+
   // Sync real onchain PulseSessionAccount balance from Solana Devnet
   const syncOnchainSession = useCallback(async () => {
     const acct = sessionAccountRef.current;
@@ -228,8 +258,14 @@ export default function ArenaPage() {
 
       sessionKeyRef.current = sessionAuthority;
       sessionAccountRef.current = sessionAccount.publicKey;
+      const newAcctStr = sessionAccount.publicKey.toBase58();
       setSessionAuthorityAddr(sessionAuthority.publicKey.toBase58());
-      setSessionAccountAddr(sessionAccount.publicKey.toBase58());
+      setSessionAccountAddr(newAcctStr);
+      try {
+        window.localStorage.setItem(`${SESSION_ACCT_PREFIX}${publicKey.toBase58()}`, newAcctStr);
+      } catch {
+        // ignore storage quota errors
+      }
       balanceRef.current = INITIAL_SESSION_SOL;
       setBalance(INITIAL_SESSION_SOL);
       setOrders([]);
@@ -697,6 +733,11 @@ export default function ArenaPage() {
       sessionAccountRef.current = null;
       setSessionAuthorityAddr(null);
       setSessionAccountAddr(null);
+      try {
+        window.localStorage.removeItem(`${SESSION_ACCT_PREFIX}${publicKey.toBase58()}`);
+      } catch {
+        // ignore
+      }
       balanceRef.current = 0;
       setBalance(0);
       setActiveTab("history");
@@ -760,7 +801,7 @@ export default function ArenaPage() {
   ]);
 
   const inspectedCell = hoveredCell ?? cells[Math.floor(cells.length / 2)] ?? null;
-  const sessionReady = Boolean(sessionAccountAddr);
+  const sessionReady = Boolean(sessionAccountAddr && sessionAuthorityAddr);
 
   return (
     <div
